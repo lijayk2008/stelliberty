@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.RegularExpressions;
 using Stelliberty.Application.Diagnostics;
@@ -11,6 +12,7 @@ namespace Stelliberty.Infrastructure.Subscriptions;
 
 public sealed class HttpRemoteSubscriptionDownloader : IRemoteSubscriptionDownloader
 {
+    private const string SubscriptionAcceptHeader = "text/yaml, application/yaml, application/x-yaml, text/plain, */*";
     private const int FailureHtmlPrefixLength = 4096;
     private const int MaxDiagnosticValueLength = 200;
     private static readonly Regex HtmlTitleRegex = new(
@@ -32,7 +34,10 @@ public sealed class HttpRemoteSubscriptionDownloader : IRemoteSubscriptionDownlo
 
     public async Task<RemoteSubscriptionDownloadResult> DownloadAsync(RemoteSubscriptionDownloadRequest request, CancellationToken cancellationToken = default)
     {
-        using var handler = new HttpClientHandler();
+        using var handler = new HttpClientHandler
+        {
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli
+        };
         if (request.ProxyMode == SubscriptionUpdateProxyMode.Direct)
         {
             handler.UseProxy = false;
@@ -53,16 +58,22 @@ public sealed class HttpRemoteSubscriptionDownloader : IRemoteSubscriptionDownlo
         {
             Timeout = TimeSpan.FromSeconds(30)
         };
-        using var message = new HttpRequestMessage(HttpMethod.Get, request.SourceLocation);
-        if (!string.IsNullOrWhiteSpace(request.UserAgent))
+        using var message = new HttpRequestMessage(HttpMethod.Get, request.SourceLocation)
         {
-            message.Headers.UserAgent.ParseAdd(request.UserAgent);
-        }
+            // Some subscription CDNs terminate TLS/HTTP2 connections from non-browser clients.
+            // Subscription payloads do not benefit from HTTP/2, so prefer the broadly compatible protocol.
+            Version = HttpVersion.Version11,
+            VersionPolicy = HttpVersionPolicy.RequestVersionExact
+        };
+        message.Headers.UserAgent.ParseAdd(SubscriptionDefaults.NormalizeUserAgent(request.UserAgent));
+        message.Headers.Accept.ParseAdd(SubscriptionAcceptHeader);
+        message.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };
+        message.Headers.Pragma.ParseAdd("no-cache");
 
         HttpResponseMessage response;
         try
         {
-            response = await client.SendAsync(message, cancellationToken);
+            response = await client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         }
         catch (HttpRequestException exception)
         {
@@ -79,13 +90,57 @@ public sealed class HttpRemoteSubscriptionDownloader : IRemoteSubscriptionDownlo
                 throw await CreateResponseFailureExceptionAsync(request, response, cancellationToken);
             }
 
-            AppLogger.Info($"Remote subscription downloaded: {request.SourceLocation}");
             var content = await HttpContentTextReader.ReadAsStringAsync(response.Content, cancellationToken);
+            if (LooksLikeHtmlDocument(content))
+            {
+                throw CreateUnexpectedHtmlResponseException(request, response, content);
+            }
+
+            AppLogger.Info($"Remote subscription downloaded: {request.SourceLocation}");
             var trafficInfo = response.Headers.TryGetValues("subscription-userinfo", out var values)
                 ? SubscriptionTrafficInfo.ParseHeader(values.FirstOrDefault() ?? string.Empty)
                 : null;
             return new RemoteSubscriptionDownloadResult(content, trafficInfo);
         }
+    }
+
+    private static HttpRequestException CreateUnexpectedHtmlResponseException(
+        RemoteSubscriptionDownloadRequest request,
+        HttpResponseMessage response,
+        string content)
+    {
+        var finalUri = response.RequestMessage?.RequestUri;
+        var title = TryReadHtmlTitle(content);
+        var details = new List<string>
+        {
+            $"HTTP {(int)response.StatusCode} {SanitizeDiagnosticValue(response.ReasonPhrase, "unknown")}",
+            $"host={SanitizeDiagnosticValue(finalUri?.Host, "unknown")}",
+            $"proxy={request.ProxyMode}",
+            "content=html"
+        };
+        if (!string.IsNullOrWhiteSpace(title))
+        {
+            details.Add($"title={title}");
+        }
+
+        return new HttpRequestException(
+            $"Subscription server returned an HTML page instead of a configuration: {string.Join("; ", details)}. The link may be expired, blocked, or require a different direct network exit.",
+            null,
+            response.StatusCode);
+    }
+
+    private static bool LooksLikeHtmlDocument(string content)
+    {
+        var trimmed = content.AsSpan().TrimStart();
+        if (!trimmed.IsEmpty && trimmed[0] == '\uFEFF')
+        {
+            trimmed = trimmed[1..].TrimStart();
+        }
+
+        return trimmed.StartsWith("<!doctype html", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("<html", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("<head", StringComparison.OrdinalIgnoreCase)
+            || trimmed.StartsWith("<body", StringComparison.OrdinalIgnoreCase);
     }
 
     private static async Task<HttpRequestException> CreateResponseFailureExceptionAsync(
@@ -153,7 +208,13 @@ public sealed class HttpRemoteSubscriptionDownloader : IRemoteSubscriptionDownlo
             return null;
         }
 
-        var match = HtmlTitleRegex.Match(Encoding.UTF8.GetString(buffer, 0, length));
+        return TryReadHtmlTitle(Encoding.UTF8.GetString(buffer, 0, length));
+    }
+
+    private static string? TryReadHtmlTitle(string content)
+    {
+        var prefix = content.Length <= FailureHtmlPrefixLength ? content : content[..FailureHtmlPrefixLength];
+        var match = HtmlTitleRegex.Match(prefix);
         return match.Success
             ? SanitizeDiagnosticValue(WebUtility.HtmlDecode(match.Groups["title"].Value), string.Empty)
             : null;

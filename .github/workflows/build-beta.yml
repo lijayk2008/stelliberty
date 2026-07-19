@@ -65,7 +65,7 @@ jobs:
           set -euo pipefail
           props_version="$(sed -n 's:.*<AppVersion>\(.*\)</AppVersion>.*:\1:p' Directory.Build.props)"
           test -n "${props_version}"
-          tags="$(gh api --paginate 'repos/Kindness-Kismet/stelliberty/releases?per_page=100' --jq '.[] | select(.draft | not) | .tag_name')"
+          tags="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name')"
           stable="${props_version}"
           while IFS= read -r tag; do
             if [[ "${tag}" =~ ^v?([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
@@ -136,9 +136,9 @@ jobs:
             exit 0
           fi
 
-          echo 'can_build=false' >> "$GITHUB_OUTPUT"
-          echo "::notice::Beta build skipped because base tag ${previous_tag} does not exist."
-          echo "Beta build skipped because base tag \`${previous_tag}\` does not exist." >> "$GITHUB_STEP_SUMMARY"
+          echo 'can_build=true' >> "$GITHUB_OUTPUT"
+          echo "::warning::Beta base tag ${previous_tag} does not exist; building with current commit as the release-note baseline."
+          echo "Beta base tag \`${previous_tag}\` does not exist; the build will continue with the current commit as the release-note baseline." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Generate beta release notes
         id: notes
@@ -148,14 +148,19 @@ jobs:
           set -euo pipefail
 
           previous_tag="${{ steps.ver.outputs.previous_tag }}"
-          git fetch --force origin "refs/tags/${previous_tag}:refs/tags/${previous_tag}"
+          if git ls-remote --exit-code --tags origin "refs/tags/${previous_tag}" >/dev/null 2>&1; then
+            git fetch --force origin "refs/tags/${previous_tag}:refs/tags/${previous_tag}"
+            log_range="${previous_tag}..${GITHUB_SHA}"
+          else
+            log_range="${GITHUB_SHA}^!"
+          fi
           {
             echo "## Changes"
             echo
             while IFS=$'\t' read -r commit short subject; do
               printf -- '- %s [`%s`](%s/%s/commit/%s)\n' \
                 "${subject}" "${short}" "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${commit}"
-            done < <(git log --reverse --format='%H%x09%h%x09%s' "${previous_tag}..${GITHUB_SHA}")
+            done < <(git log --reverse --format='%H%x09%h%x09%s' "${log_range}")
           } > release_notes.md
 
           echo "========== Release Notes =========="
@@ -368,7 +373,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          repository: Kindness-Kismet/stelliberty
+          repository: ${{ github.repository }}
           tag_name: ${{ needs.prepare.outputs.tag }}
           target_commitish: ${{ github.sha }}
           name: ${{ needs.prepare.outputs.app_display_name }} ${{ needs.prepare.outputs.version }}

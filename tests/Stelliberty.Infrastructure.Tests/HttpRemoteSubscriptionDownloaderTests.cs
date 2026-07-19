@@ -26,6 +26,61 @@ public sealed class HttpRemoteSubscriptionDownloaderTests
         Assert.Equal(body, result.Content);
     }
 
+    [Fact(DisplayName = "Remote subscription downloader sends compatible direct request headers")]
+    public async Task RemoteSubscriptionDownloaderSendsCompatibleDirectRequestHeaders()
+    {
+        const string body = "proxies: []\nproxy-groups: []\nrules: []\n";
+        await using var server = TestHttpServer.Start(body, "text/plain; charset=utf-8");
+        var downloader = new HttpRemoteSubscriptionDownloader();
+
+        await downloader.DownloadAsync(new RemoteSubscriptionDownloadRequest(
+            "sub-1",
+            server.Url,
+            string.Empty,
+            SubscriptionUpdateProxyMode.Direct));
+
+        var request = await server.RequestHeaders.WaitAsync(TimeSpan.FromSeconds(1));
+        Assert.StartsWith("GET /subscription HTTP/1.1", request, StringComparison.Ordinal);
+        Assert.Contains("User-Agent: clash.meta", request, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Accept: text/yaml", request, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Cache-Control: no-cache", request, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact(DisplayName = "Remote subscription downloader rejects successful HTML error pages")]
+    public async Task RemoteSubscriptionDownloaderRejectsSuccessfulHtmlErrorPages()
+    {
+        const string body = "<!doctype html><html><head><title>Link expired</title></head><body>Forbidden</body></html>";
+        await using var server = TestHttpServer.Start(body, "text/html; charset=utf-8");
+        var downloader = new HttpRemoteSubscriptionDownloader();
+
+        var exception = await Assert.ThrowsAsync<HttpRequestException>(() => downloader.DownloadAsync(
+            new RemoteSubscriptionDownloadRequest(
+                "sub-1",
+                server.Url,
+                string.Empty,
+                SubscriptionUpdateProxyMode.Direct)));
+
+        Assert.Contains("HTML page instead of a configuration", exception.Message, StringComparison.Ordinal);
+        Assert.Contains("title=Link expired", exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(server.Url, exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact(DisplayName = "Remote subscription downloader accepts YAML served with HTML content type")]
+    public async Task RemoteSubscriptionDownloaderAcceptsYamlServedWithHtmlContentType()
+    {
+        const string body = "proxies: []\nproxy-groups: []\nrules: []\n";
+        await using var server = TestHttpServer.Start(body, "text/html; charset=utf-8");
+        var downloader = new HttpRemoteSubscriptionDownloader();
+
+        var result = await downloader.DownloadAsync(new RemoteSubscriptionDownloadRequest(
+            "sub-1",
+            server.Url,
+            string.Empty,
+            SubscriptionUpdateProxyMode.Direct));
+
+        Assert.Equal(body, result.Content);
+    }
+
     [Fact(DisplayName = "Remote subscription downloader reads current core proxy endpoint")]
     public async Task RemoteSubscriptionDownloaderReadsCurrentCoreProxyEndpoint()
     {
@@ -80,6 +135,7 @@ public sealed class HttpRemoteSubscriptionDownloaderTests
         private readonly byte[] _bodyBytes;
         private readonly string _contentType;
         private readonly Task _serverTask;
+        private readonly TaskCompletionSource<string> _requestHeaders = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         private TestHttpServer(TcpListener listener, byte[] bodyBytes, string contentType)
         {
@@ -94,6 +150,8 @@ public sealed class HttpRemoteSubscriptionDownloaderTests
         public int Port { get; }
 
         public string Url { get; }
+
+        public Task<string> RequestHeaders => _requestHeaders.Task;
 
         public static TestHttpServer Start(string body, string contentType)
         {
@@ -123,14 +181,14 @@ public sealed class HttpRemoteSubscriptionDownloaderTests
         {
             using var client = await _listener.AcceptTcpClientAsync();
             await using var stream = client.GetStream();
-            await ReadRequestHeadersAsync(stream);
+            _requestHeaders.TrySetResult(await ReadRequestHeadersAsync(stream));
             var headers = Encoding.ASCII.GetBytes(
                 $"HTTP/1.1 200 OK\r\nContent-Type: {_contentType}\r\nContent-Length: {_bodyBytes.Length}\r\nConnection: close\r\n\r\n");
             await stream.WriteAsync(headers);
             await stream.WriteAsync(_bodyBytes);
         }
 
-        private static async Task ReadRequestHeadersAsync(NetworkStream stream)
+        private static async Task<string> ReadRequestHeadersAsync(NetworkStream stream)
         {
             var buffer = new byte[1024];
             var builder = new StringBuilder();
@@ -139,11 +197,13 @@ public sealed class HttpRemoteSubscriptionDownloaderTests
                 var read = await stream.ReadAsync(buffer);
                 if (read == 0)
                 {
-                    return;
+                    return builder.ToString();
                 }
 
                 builder.Append(Encoding.ASCII.GetString(buffer, 0, read));
             }
+
+            return builder.ToString();
         }
     }
 }
